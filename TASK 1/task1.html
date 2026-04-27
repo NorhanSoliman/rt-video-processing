@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0" />
+  <title>Real-time Video Processing with Three.js</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #aaaaaa;
+      font-family: Monospace;
+    }
+  </style>
+</head>
+
+<body>
+  <!-- Load Three.js using import maps -->
+  <script async src="https://unpkg.com/es-module-shims@1.3.6/dist/es-module-shims.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.184.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.184.0/examples/jsm/"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GUI } from "three/addons/libs/lil-gui.module.min.js";
+    import WEBGL from "three/addons/capabilities/WebGL.js";
+    
+    // Import our shared image processing module
+    import { TextureProcessor, 
+      vertexShader, 
+      fragmentShaderGaussian,
+      fragmentShaderLaplacian,
+      fragmentShaderSeparableGaussianH,
+      fragmentShaderSeparableGaussianV,
+      fragmentShaderMedian
+    } from "./VideoProcessor.js";
+
+    // --- Main Application Variables ---
+    let camera, controls, scene, renderer;
+    let video, videoTexture;
+    let currentProcessor, currentMaterial;
+
+
+    // For separable Gaussian, we need TWO processors (horizontal, then vertical)
+    let separableProcessorH, separableProcessorV;
+    let separableMaterialH, separableMaterialV;
+
+    // GUI parameters
+    const params = {
+      filter: 'Gaussian Blur',
+      // Gaussian parameters
+      gaussianKernelSize: 5,
+      gaussianSigma: 2.0,
+      // Laplacian parameters
+      laplacianDisplayNorm: false,
+      // Separable Gaussian parameters (same as regular Gaussian)
+      separableKernelSize: 5,
+      separableSigma: 2.0
+    };
+
+    
+    // Initialize and start the application
+    init();
+    animate();
+
+    function init() {
+      // 1. Check for WebGL 2 support (needed for our shader features like texelFetch)
+      if (WEBGL.isWebGL2Available() === false) {
+        document.body.appendChild(WEBGL.getWebGL2ErrorMessage());
+        return;
+      }
+
+      // 2. Setup Renderer
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("webgl2");
+      document.body.appendChild(canvas);
+
+      renderer = new THREE.WebGLRenderer({ canvas: canvas, context: context });
+      renderer.autoClear = false;
+      renderer.setPixelRatio(window.devicePixelRatio);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+
+      // 3. Setup Main Scene and Camera
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.001, 10);
+      camera.position.z = 1.0;
+
+      // 4. Setup Controls (allows user to rotate/zoom the camera)
+      controls = new OrbitControls(camera, renderer.domElement);
+      controls.minDistance = 0.005;
+      controls.maxDistance = 2.0;
+      controls.enableRotate = true;
+
+      // 5. Setup Video Element
+      video = document.createElement("video");
+      video.src = "video.mp4";
+      video.load();
+      video.muted = true; // Video must be muted to autoplay in many browsers
+      video.loop = true;
+
+      // Wait for video data to load before creating textures and materials
+      video.onloadeddata = () => {
+        // Create a texture that updates with the video playback
+        videoTexture = new THREE.VideoTexture(video);
+        videoTexture.minFilter = THREE.NearestFilter;
+        videoTexture.magFilter = THREE.NearestFilter;
+        videoTexture.generateMipmaps = false;
+        videoTexture.format = THREE.RGBAFormat;
+
+        
+        // Initialize all shader materials
+        setupMaterials();
+
+        // Setup the 3D planes to display the results
+        setupPlanes();
+
+        // Setup GUI interactions
+        setupGUI();
+
+        // Start video playback
+        video.play();
+      };
+
+      // Handle window resizing
+      window.addEventListener("resize", onWindowResize);
+    }
+
+
+    // ========================================================================
+    // MATERIAL SETUP - Create all shader materials
+    // ========================================================================
+    function setupMaterials() {
+      // MATERIAL 1: Gaussian Blur (2D)
+      const gaussianMaterial = new THREE.RawShaderMaterial({
+        uniforms: {
+          imageTexture: { value: videoTexture },
+          kernelSize: { value: params.gaussianKernelSize },
+          sigma: { value: params.gaussianSigma }
+        },
+        vertexShader: vertexShader,
+        fragmentShader: fragmentShaderGaussian,
+        glslVersion: THREE.GLSL3,
+      });
+
+      // MATERIAL 2: Laplacian Edge Detection
+      const laplacianMaterial = new THREE.RawShaderMaterial({
+        uniforms: {
+          imageTexture: { value: videoTexture },
+          displayNorm: { value: params.laplacianDisplayNorm }
+        },
+        vertexShader: vertexShader,
+        fragmentShader: fragmentShaderLaplacian,
+        glslVersion: THREE.GLSL3,
+      });
+
+      // MATERIAL 3a: Separable Gaussian - Horizontal Pass
+      separableMaterialH = new THREE.RawShaderMaterial({
+        uniforms: {
+          imageTexture: { value: videoTexture },
+          kernelSize: { value: params.separableKernelSize },
+          sigma: { value: params.separableSigma }
+        },
+        vertexShader: vertexShader,
+        fragmentShader: fragmentShaderSeparableGaussianH,
+        glslVersion: THREE.GLSL3,
+      });
+
+      // MATERIAL 3b: Separable Gaussian - Vertical Pass
+      // This will read from the output of horizontal pass!
+      separableMaterialV = new THREE.RawShaderMaterial({
+        uniforms: {
+          imageTexture: { value: null },  // Will be set to H pass output
+          kernelSize: { value: params.separableKernelSize },
+          sigma: { value: params.separableSigma }
+        },
+        vertexShader: vertexShader,
+        fragmentShader: fragmentShaderSeparableGaussianV,
+        glslVersion: THREE.GLSL3,
+      });
+
+      // MATERIAL 4: Median Filter
+      const medianMaterial = new THREE.RawShaderMaterial({
+        uniforms: {
+          imageTexture: { value: videoTexture }
+        },
+        vertexShader: vertexShader,
+        fragmentShader: fragmentShaderMedian,
+        glslVersion: THREE.GLSL3,
+      });
+
+      // Store materials for easy access
+      window.materials = {
+        gaussian: gaussianMaterial,
+        laplacian: laplacianMaterial,
+        median: medianMaterial
+      };
+
+      // Create processors for separable Gaussian (needs two!)
+      separableProcessorH = new TextureProcessor(
+        video.videoWidth,
+        video.videoHeight,
+        separableMaterialH
+      );
+
+      separableProcessorV = new TextureProcessor(
+        video.videoWidth,
+        video.videoHeight,
+        separableMaterialV
+      );
+
+      // Connect the two passes: V reads from H's output
+      separableMaterialV.uniforms.imageTexture.value = separableProcessorH.renderTarget.texture;
+
+      // Start with Gaussian blur
+      //switchFilter('Gaussian Blur');
+    }
+
+    // ========================================================================
+    // PLANE SETUP - Create display planes
+    // ========================================================================
+    function setupPlanes() {
+      const aspectRatio = video.videoHeight / video.videoWidth;
+
+      // PROCESSED PLANE (front) - Shows the filtered result
+      const processedGeometry = new THREE.PlaneGeometry(1, aspectRatio);
+      const processedMaterial = new THREE.MeshBasicMaterial({
+        map: null,  // Will be set when filter changes
+        side: THREE.DoubleSide,
+      });
+      window.processedPlane = new THREE.Mesh(processedGeometry, processedMaterial);
+      window.processedPlane.position.z = 0.2;
+      scene.add(window.processedPlane);
+
+      // ORIGINAL PLANE (back) - Shows the unprocessed video
+      const originalGeometry = new THREE.PlaneGeometry(1, aspectRatio);
+      const originalMaterial = new THREE.MeshBasicMaterial({
+        map: videoTexture,
+        side: THREE.DoubleSide,
+      });
+      const originalPlane = new THREE.Mesh(originalGeometry, originalMaterial);
+      originalPlane.position.z = -0.2;
+      scene.add(originalPlane);
+    }
+
+    // ========================================================================
+    // FILTER SWITCHING LOGIC
+    // ========================================================================
+    function switchFilter(filterName) {
+      console.log('Switching to:', filterName);
+      
+      // Update info panel
+      // document.getElementById('filterInfo').textContent = filterDescriptions[filterName];
+
+      if (filterName === 'Gaussian Blur') {
+        currentMaterial = window.materials.gaussian;
+        currentProcessor = new TextureProcessor(
+          video.videoWidth,
+          video.videoHeight,
+          currentMaterial
+        );
+        window.processedPlane.material.map = currentProcessor.renderTarget.texture;
+        
+      } else if (filterName === 'Laplacian') {
+        currentMaterial = window.materials.laplacian;
+        currentProcessor = new TextureProcessor(
+          video.videoWidth,
+          video.videoHeight,
+          currentMaterial
+        );
+        window.processedPlane.material.map = currentProcessor.renderTarget.texture;
+        
+      } else if (filterName === 'Separable Gaussian') {
+        // For separable, we use the TWO-PASS system
+        currentProcessor = null;  // We'll handle this manually in animate()
+        window.processedPlane.material.map = separableProcessorV.renderTarget.texture;
+        
+      } else if (filterName === 'Median Filter') {
+        currentMaterial = window.materials.median;
+        currentProcessor = new TextureProcessor(
+          video.videoWidth,
+          video.videoHeight,
+          currentMaterial
+        );
+        window.processedPlane.material.map = currentProcessor.renderTarget.texture;
+      }
+    }
+
+    function setupGUI() {
+      const gui = new GUI();
+      gui.width = 320;
+
+      // Filter selection
+      gui.add(params, 'filter', [
+        'Gaussian Blur',
+        'Laplacian',
+        'Separable Gaussian',
+        'Median Filter'
+      ]).name('Filter Type').onChange((value) => {
+        switchFilter(value);
+      });
+
+      // Gaussian Blur controls
+      const gaussianFolder = gui.addFolder('Gaussian Blur');
+      gaussianFolder.add(params, 'gaussianKernelSize', 3, 21, 2).name('Kernel Size')
+        .onChange((value) => {
+          window.materials.gaussian.uniforms.kernelSize.value = value;
+        });
+      gaussianFolder.add(params, 'gaussianSigma', 0.5, 10.0).name('Sigma (σ)')
+        .onChange((value) => {
+          window.materials.gaussian.uniforms.sigma.value = value;
+        });
+      gaussianFolder.close();
+
+      // Laplacian controls
+      const laplacianFolder = gui.addFolder('Laplacian');
+      laplacianFolder.add(params, 'laplacianDisplayNorm').name('Show Norm (Grayscale)')
+        .onChange((value) => {
+          window.materials.laplacian.uniforms.displayNorm.value = value;
+        });
+      laplacianFolder.close();
+
+      // Separable Gaussian controls
+      const separableFolder = gui.addFolder('Separable Gaussian');
+      separableFolder.add(params, 'separableKernelSize', 3, 21, 2).name('Kernel Size')
+        .onChange((value) => {
+          separableMaterialH.uniforms.kernelSize.value = value;
+          separableMaterialV.uniforms.kernelSize.value = value;
+        });
+      separableFolder.add(params, 'separableSigma', 0.5, 10.0).name('Sigma (σ)')
+        .onChange((value) => {
+          separableMaterialH.uniforms.sigma.value = value;
+          separableMaterialV.uniforms.sigma.value = value;
+        });
+      separableFolder.close();
+
+      // Median Filter - no parameters needed!
+      const medianFolder = gui.addFolder('Median Filter');
+      medianFolder.add({ info: 'No parameters - Fixed 3×3 kernel' }, 'info').name('Info').disable();
+      medianFolder.close();
+
+      // Video controls
+      const videoFolder = gui.addFolder('Video Controls');
+      videoFolder.add({
+        togglePlayPause: () => {
+          if (video.paused) video.play();
+          else video.pause();
+        }
+      }, 'togglePlayPause').name('Play / Pause');
+      
+      videoFolder.add({
+        skipForward: () => {
+          video.currentTime += 5;
+        }
+      }, 'skipForward').name('Skip +5s');
+      videoFolder.open();
+    }
+
+    // ========================================================================
+    // WINDOW RESIZE HANDLER
+    // ========================================================================
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    // ========================================================================
+    // ANIMATION LOOP - This runs every frame!
+    // ========================================================================
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      
+      renderer.clear();
+
+      // Process the current video frame
+      if (params.filter === 'Separable Gaussian') {
+        // TWO-PASS PROCESSING for separable Gaussian
+        // Pass 1: Horizontal blur
+        separableProcessorH.process(renderer);
+        // Pass 2: Vertical blur (reads from Pass 1's output)
+        separableProcessorV.process(renderer);
+      } else if (currentProcessor) {
+        // SINGLE-PASS PROCESSING for other filters
+        currentProcessor.process(renderer);
+      }
+
+      // Render the 3D scene
+      renderer.render(scene, camera);
+    }
+  </script>
+</body>
+</html>
