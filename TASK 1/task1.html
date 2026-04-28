@@ -124,6 +124,8 @@
         // Setup the 3D planes to display the results
         setupPlanes();
 
+        switchFilter('Gaussian Blur');
+
         // Setup GUI interactions
         setupGUI();
 
@@ -259,7 +261,7 @@
       console.log('Switching to:', filterName);
       
       // Update info panel
-      // document.getElementById('filterInfo').textContent = filterDescriptions[filterName];
+      //document.getElementById('filterInfo').textContent = filterDescriptions[filterName];
 
       if (filterName === 'Gaussian Blur') {
         currentMaterial = window.materials.gaussian;
